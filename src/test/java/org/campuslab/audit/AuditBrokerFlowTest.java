@@ -19,6 +19,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
@@ -56,6 +57,7 @@ class AuditBrokerFlowTest {
     private static final String SUFFIX = UUID.randomUUID().toString().substring(0, 8);
     private static final String TOPIC = "bookings.events.it-" + SUFFIX;
     private static final String DLT = TOPIC + ".DLT";
+    private static final String TIMELINE_TOPIC = "audit.timeline.it-" + SUFFIX;
     private static final String EVENT_PREFIX = "it-" + SUFFIX + "-";
 
     // bookingId únicos por test para no cruzarse con datos reales ni entre tests
@@ -66,6 +68,9 @@ class AuditBrokerFlowTest {
         registry.add("campuslab.audit.topic", () -> TOPIC);
         registry.add("spring.kafka.consumer.group-id", () -> "audit-it-" + SUFFIX);
         registry.add("spring.kafka.bootstrap-servers", () -> BOOTSTRAP);
+        // El Kafka de desarrollo tiene 1 broker y el resumen del timeline no debe mezclarse con el audit.timeline real
+        registry.add("campuslab.kafka.topics.replicas", () -> 1);
+        registry.add("campuslab.kafka.topics.audit-timeline.name", () -> TIMELINE_TOPIC);
         // Si un mensaje inválido se reintentara, este back-off de 10 s retrasaría al siguiente: el test lo detectaría
         registry.add("campuslab.audit.retry.initial-interval-ms", () -> 10_000);
         registry.add("campuslab.audit.retry.max-attempts", () -> 3);
@@ -83,6 +88,16 @@ class AuditBrokerFlowTest {
         assumeThat(reachable("localhost", DB_PORT)).as("No hay PostgreSQL en localhost:%d", DB_PORT).isTrue();
         String[] kafkaAddress = BOOTSTRAP.split(",")[0].split(":");
         assumeThat(reachable(kafkaAddress[0], Integer.parseInt(kafkaAddress[1]))).as("No hay Kafka en %s", BOOTSTRAP).isTrue();
+
+        // El clúster del proyecto no crea tópicos solo (auto.create.topics.enable=false) y exige min.insync.replicas=2 por defecto:
+        // el test crea los suyos, efímeros, con 1 réplica y min.insync.replicas=1
+        try (AdminClient admin = AdminClient.create(Map.<String, Object>of("bootstrap.servers", BOOTSTRAP))) {
+            Map<String, String> ephemeral = Map.of("min.insync.replicas", "1");
+            admin.createTopics(List.of(new NewTopic(TOPIC, 3, (short) 1).configs(ephemeral),
+                    new NewTopic(DLT, 3, (short) 1).configs(ephemeral))).all().get();
+        } catch (Exception ex) {
+            throw new IllegalStateException("No se pudieron crear los tópicos de prueba", ex);
+        }
     }
 
     @AfterEach
@@ -96,7 +111,7 @@ class AuditBrokerFlowTest {
             return;   // la clase se omitió: no hay nada que borrar
         }
         try (AdminClient admin = AdminClient.create(Map.<String, Object>of("bootstrap.servers", BOOTSTRAP))) {
-            admin.deleteTopics(List.of(TOPIC, DLT)).all().get();
+            admin.deleteTopics(List.of(TOPIC, DLT, TIMELINE_TOPIC)).all().get();
         } catch (Exception ignored) {
             // el tópico puede no existir (p. ej. la DLT si nunca se usó)
         }
@@ -221,7 +236,7 @@ class AuditBrokerFlowTest {
         awaitEvents(booking, 1);
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(9));
 
-        assertThat(dltValues()).contains("{esto no es json");
+        assertThat(dltValues("{esto no es json")).contains("{esto no es json");
     }
 
     @Test
@@ -235,7 +250,7 @@ class AuditBrokerFlowTest {
 
         awaitEvents(booking, 1);
 
-        assertThat(dltValues()).contains(incomplete);
+        assertThat(dltValues(incomplete)).contains(incomplete);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_events WHERE event_id = ?", Long.class,
                 EVENT_PREFIX + "sin-booking")).isZero();
     }
@@ -264,8 +279,8 @@ class AuditBrokerFlowTest {
         return total == null ? 0 : total;
     }
 
-    /** Todo lo que hay en la DLT del tópico de este test. */
-    private List<String> dltValues() {
+    /** Lo que hay en la DLT del tópico de este test, esperando hasta que aparezca {@code expected} (la DLT tiene 3 particiones y la comparten los tests). */
+    private List<String> dltValues(String expected) {
         Properties props = new Properties();
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, BOOTSTRAP);
         props.put(ConsumerConfig.GROUP_ID_CONFIG, "dlt-reader-" + UUID.randomUUID());
@@ -279,7 +294,7 @@ class AuditBrokerFlowTest {
                 for (ConsumerRecord<String, String> record : consumer.poll(Duration.ofMillis(500))) {
                     values.add(record.value());
                 }
-                return !values.isEmpty();
+                return values.contains(expected);
             });
         }
         return values;

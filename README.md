@@ -253,16 +253,38 @@ Registra **quién hizo qué sobre una reserva, cuándo y desde dónde** y lo exp
 
 ```
 ms-campuslab-bookings ──(evento)──▶ Kafka  bookings.events ──▶ ms-campuslab-audit ──▶ PostgreSQL (audit_db)
+                                         │                                     └──(resumen por reserva)──▶ Kafka audit.timeline ──▶ ms-campuslab-report
                                          └─ si el mensaje es inválido o falla ──▶ bookings.events.DLT
 Frontend ─▶ BFF GET /api/audit ─▶ ms-campuslab-audit GET /api/audit/events   (solo ADMIN y AUDITOR)
 ```
 
 - **Consumidor** (`messaging/consumer`): lee `bookings.events`, lo convierte en un hecho auditable y lo guarda de forma
   **idempotente** (`event_id` único: un mensaje repetido no se guarda dos veces).
+- **Productor** (`messaging/producer`): después de registrar el hecho, publica en `audit.timeline` el **resumen del timeline de esa reserva**
+  (estado actual, primer y último hecho, cantidad de hechos), con clave = `bookingId`. El tópico es `compact,delete`: Kafka conserva solo el
+  último resumen de cada reserva, así `ms-campuslab-report` obtiene el estado actual de cada una (y calcula el tiempo de ciclo) sin consultar
+  esta base. El envío espera la confirmación de las réplicas (`acks=all`): si falla, el mensaje de `bookings.events` se reintenta (el registro es
+  idempotente y el resumen se recalcula desde la base, así un reintento nunca duplica ni publica un resumen viejo).
 - **Errores**: un mensaje ilegible o incompleto va **directo** a `bookings.events.DLT` (reintentarlo no lo arregla); una falla
   transitoria (p. ej. la base de datos) se reintenta con backoff exponencial y luego va a la DLT. Nunca bloquea los mensajes siguientes.
 - **Quién y desde dónde**: `ms-campuslab-bookings` agrega al evento el correo, nombre y rol del JWT y la IP del cliente
   (`X-Forwarded-For`, que el BFF reenvía desde API Management).
+
+### Configuración de Kafka
+
+Todo el cliente está en `application.yml` (`spring.kafka`) y los tópicos en `campuslab.kafka.topics` + `config/KafkaTopicConfig`:
+
+| Qué | Valor | Por qué |
+|---|---|---|
+| Consumer group | `audit-group` | Las instancias del servicio se reparten las particiones de `bookings.events`; `report-group` lee el mismo tópico por su cuenta |
+| `enable-auto-commit` / `ack-mode` | `false` / `record` | El offset se confirma después de procesar (o de mandar a la DLT) cada mensaje |
+| `partition.assignment.strategy` | `CooperativeStickyAssignor` | Al sumar/quitar instancias solo se mueven las particiones necesarias |
+| `concurrency` | `3` | Un hilo por partición |
+| Productor | `acks=all`, idempotente, `snappy`, `linger.ms=20`, `batch.size=32 KB` | Un resumen confirmado no se pierde ni se duplica; menos viajes de red |
+| `audit.timeline` | 3 particiones · 3 réplicas · `compact,delete` · 30 días | Tópico de estado: último resumen por reserva |
+| `bookings.events.DLT` | 3 particiones · 3 réplicas · `delete` · 14 días | Mensajes que no se pudieron procesar |
+
+Con un Kafka de un solo broker: `KAFKA_TOPIC_REPLICAS=1`. Detalle de la topología: `campuslab-infra/kafka/README.md`.
 
 ### API (solo lectura, roles ADMIN y AUDITOR)
 
@@ -285,11 +307,14 @@ TENANT_ID=<tenant de Azure AD> mvn spring-boot:run     # puerto 8086
 | Variable | Por defecto | Uso |
 |---|---|---|
 | `DB_HOST` / `DB_PORT` / `DB_NAME` / `DB_USER` / `DB_PASSWORD` | `localhost` / `5436` / `audit_db` / `audit` / `audit` | Base de datos |
-| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Kafka |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Kafka (varios brokers separados por coma) |
+| `KAFKA_TOPIC_REPLICAS` / `KAFKA_TOPIC_MIN_ISR` | `3` / `2` | Réplicas de los tópicos que declara este servicio (1 con un solo broker) |
 | `TENANT_ID` | `changeme` | Tenant de Azure AD que emite el JWT |
 | `SERVER_PORT` | `8086` | Puerto HTTP |
 
 ### Tests
 
-`mvn test`. Las pruebas unitarias y de capa web no necesitan nada; `AuditBrokerFlowTest` prueba el flujo completo contra Kafka y
-PostgreSQL reales (tópico y grupo únicos por ejecución) y se omite solo si no están en `localhost:9092` / `localhost:5436`.
+`mvn test`. Las pruebas unitarias y de capa web no necesitan nada. `AuditKafkaFlowTest` prueba la **mensajería** contra un broker Kafka real
+**embebido** (sin Docker) y con el `application.yml` real: consumir → registrar → publicar en `audit.timeline`, y qué pasa al fallar
+(reintentos con backoff y DLT con la causa en los headers). `AuditBrokerFlowTest` prueba el flujo completo contra Kafka y PostgreSQL reales
+(tópico y grupo únicos por ejecución) y se omite solo si no están en `localhost:9092` / `localhost:5436`.

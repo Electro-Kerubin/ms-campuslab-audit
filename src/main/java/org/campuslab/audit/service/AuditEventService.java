@@ -11,6 +11,7 @@ import jakarta.persistence.criteria.Predicate;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.campuslab.audit.dto.AuditEventResponse;
+import org.campuslab.audit.dto.AuditTimelineEntry;
 import org.campuslab.audit.dto.BookingEventEnvelope;
 import org.campuslab.audit.dto.BookingEventPayload;
 import org.campuslab.audit.entity.AuditEvent;
@@ -165,6 +166,34 @@ public class AuditEventService {
         return events.findByBookingIdOrderByOccurredAtAscIdAsc(bookingId, PageRequest.of(0, MAX_LIMIT)).stream()
                 .map(this::toResponse)
                 .toList();
+    }
+
+    /**
+     * Resumen del timeline de una reserva (primer y último hecho, estado actual, cantidad de hechos), calculado desde
+     * la base. Es lo que se publica en audit.timeline: se recalcula en cada llamada, así un mensaje repetido o
+     * reprocesado nunca publica un resumen viejo.
+     *
+     * @throws InvalidAuditEventException si la reserva no tiene hechos registrados (no hay nada que resumir)
+     */
+    @Transactional(readOnly = true)
+    public AuditTimelineEntry timelineSummary(Long bookingId) {
+        List<AuditEvent> facts = events.findByBookingIdOrderByOccurredAtAscIdAsc(bookingId, PageRequest.of(0, MAX_LIMIT));
+        if (facts.isEmpty()) {
+            throw new InvalidAuditEventException("La reserva " + bookingId + " no tiene hechos registrados");
+        }
+        AuditEvent first = facts.get(0);
+        AuditEvent last = facts.get(facts.size() - 1);
+        Object status = last.getDetails() == null ? null : last.getDetails().get("status");
+        return new AuditTimelineEntry(
+                bookingId,
+                last.getResourceId() != null ? last.getResourceId() : first.getResourceId(),
+                last.getEventType().getCode(),
+                status == null ? null : status.toString(),
+                first.getOccurredAt(),
+                last.getOccurredAt(),
+                facts.size(),
+                last.getActorEmail(),
+                last.getActorRole());
     }
 
     private AuditEventResponse toResponse(AuditEvent e) {
