@@ -6,14 +6,20 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import java.time.Instant;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.campuslab.audit.dto.BookingEventEnvelope;
+import org.campuslab.audit.dto.AuditTimelineEntry;
 import org.campuslab.audit.exception.InvalidAuditEventException;
+import org.campuslab.audit.messaging.producer.AuditTimelineProducer;
+import org.campuslab.audit.messaging.producer.TimelinePublishException;
 import org.campuslab.audit.service.AuditEventService;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -35,7 +41,8 @@ class BookingEventConsumerTest {
     // El mismo ObjectMapper que arma Spring Boot
     private final ObjectMapper objectMapper = Jackson2ObjectMapperBuilder.json().build();
     private final AuditEventService service = mock(AuditEventService.class);
-    private final BookingEventConsumer consumer = new BookingEventConsumer(objectMapper, service);
+    private final AuditTimelineProducer timelineProducer = mock(AuditTimelineProducer.class);
+    private final BookingEventConsumer consumer = new BookingEventConsumer(objectMapper, service, timelineProducer);
 
     @Test
     void interpretaElMensajeRealDeBookingsYLoRegistra() {
@@ -83,6 +90,47 @@ class BookingEventConsumerTest {
     void unMensajeNuloSeRechazaSinReintentos() {
         assertThatThrownBy(() -> consumer.consume(record(null))).isInstanceOf(InvalidAuditEventException.class);
         verify(service, never()).record(any(), any());
+    }
+
+    // ---------- publicación del timeline (tópico audit.timeline) ----------
+
+    @Test
+    void despuesDeRegistrarPublicaElResumenDelTimelineConLaTrazabilidadDelEventoOrigen() {
+        AuditTimelineEntry summary = new AuditTimelineEntry(7L, 3L, "BOOKING_APPROVED", "APROBADA",
+                Instant.parse("2026-10-19T10:00:00Z"), Instant.parse("2026-10-19T11:00:00Z"), 2, "tec@duocuc.cl", "TECNICO");
+        when(service.timelineSummary(7L)).thenReturn(summary);
+
+        consumer.consume(record(WIRE_FORMAT));
+
+        verify(timelineProducer).publish(summary, "4d08738a-65c7-403b-a30a-caafffce2d71", "4d08738a-65c7-403b-a30a-caafffce2d71");
+    }
+
+    @Test
+    void unEventoRepetidoIgualRepublicaElTimelineParaCompletarUnaEntregaAnteriorFallida() {
+        when(service.record(any(), eq("bookings.events"))).thenReturn(false);
+        when(service.timelineSummary(7L)).thenReturn(new AuditTimelineEntry(7L, 3L, "BOOKING_APPROVED", "APROBADA",
+                Instant.now(), Instant.now(), 1, null, null));
+
+        consumer.consume(record(WIRE_FORMAT));
+
+        verify(timelineProducer).publish(any(), any(), any());
+    }
+
+    @Test
+    void siKafkaNoConfirmaElTimelineLaExcepcionSubeParaQueElMensajeSeReintente() {
+        when(service.timelineSummary(7L)).thenReturn(new AuditTimelineEntry(7L, 3L, "BOOKING_APPROVED", "APROBADA",
+                Instant.now(), Instant.now(), 1, null, null));
+        doThrow(new TimelinePublishException("sin confirmación", new RuntimeException()))
+                .when(timelineProducer).publish(any(), any(), any());
+
+        assertThatThrownBy(() -> consumer.consume(record(WIRE_FORMAT))).isInstanceOf(TimelinePublishException.class);
+    }
+
+    @Test
+    void siElMensajeEsInvalidoNoSePublicaNingunTimeline() {
+        assertThatThrownBy(() -> consumer.consume(record("{esto no es json"))).isInstanceOf(InvalidAuditEventException.class);
+
+        verifyNoInteractions(timelineProducer);
     }
 
     private static ConsumerRecord<String, String> record(String value) {

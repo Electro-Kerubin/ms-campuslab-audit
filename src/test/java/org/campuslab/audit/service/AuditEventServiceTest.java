@@ -3,6 +3,7 @@ package org.campuslab.audit.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -13,6 +14,7 @@ import java.util.List;
 import java.util.Optional;
 
 import org.campuslab.audit.dto.AuditEventResponse;
+import org.campuslab.audit.dto.AuditTimelineEntry;
 import org.campuslab.audit.dto.BookingEventEnvelope;
 import org.campuslab.audit.dto.BookingEventPayload;
 import org.campuslab.audit.entity.AuditEvent;
@@ -189,7 +191,51 @@ class AuditEventServiceTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("BOOKING_INVENTADO");
     }
 
+    // ---------- Resumen del timeline (audit.timeline) ----------
+
+    @Test
+    void elResumenDelTimelineTomaElPrimerYElUltimoHechoDeLaReserva() {
+        AuditEvent first = fact("BOOKING_CREATED", "SOLICITADA", "alumno@duocuc.cl", "ESTUDIANTE", Instant.parse("2026-10-19T10:00:00Z"));
+        AuditEvent middle = fact("BOOKING_APPROVED", "APROBADA", "tec@duocuc.cl", "TECNICO", Instant.parse("2026-10-19T10:30:00Z"));
+        AuditEvent last = fact("BOOKING_RETURNED", "DEVUELTA", "tec@duocuc.cl", "TECNICO", Instant.parse("2026-10-19T12:15:00Z"));
+        when(events.findByBookingIdOrderByOccurredAtAscIdAsc(eq(7L), any(org.springframework.data.domain.Pageable.class)))
+                .thenReturn(List.of(first, middle, last));
+
+        AuditTimelineEntry summary = service.timelineSummary(7L);
+
+        assertThat(summary.bookingId()).isEqualTo(7L);
+        assertThat(summary.resourceId()).isEqualTo(3L);
+        assertThat(summary.lastEventType()).isEqualTo("BOOKING_RETURNED");
+        assertThat(summary.lastStatus()).isEqualTo("DEVUELTA");
+        assertThat(summary.firstEventAt()).isEqualTo(Instant.parse("2026-10-19T10:00:00Z"));
+        assertThat(summary.lastEventAt()).isEqualTo(Instant.parse("2026-10-19T12:15:00Z"));
+        assertThat(summary.eventCount()).isEqualTo(3);
+        assertThat(summary.lastActorEmail()).isEqualTo("tec@duocuc.cl");
+        assertThat(summary.lastActorRole()).isEqualTo("TECNICO");
+    }
+
+    @Test
+    void unaReservaSinHechosNoTieneResumenYSeRechazaSinReintentos() {
+        when(events.findByBookingIdOrderByOccurredAtAscIdAsc(eq(99L), any(org.springframework.data.domain.Pageable.class)))
+                .thenReturn(List.of());
+
+        assertThatThrownBy(() -> service.timelineSummary(99L))
+                .isInstanceOf(InvalidAuditEventException.class).hasMessageContaining("99");
+    }
+
     // ---------- helpers ----------
+
+    private static AuditEvent fact(String typeCode, String status, String actorEmail, String actorRole, Instant at) {
+        AuditEvent event = new AuditEvent();
+        event.setEventType(type(typeCode));
+        event.setBookingId(7L);
+        event.setResourceId(3L);
+        event.setActorEmail(actorEmail);
+        event.setActorRole(actorRole);
+        event.setOccurredAt(at);
+        event.setDetails(java.util.Map.of("status", status));
+        return event;
+    }
 
     private AuditEvent saved() {
         ArgumentCaptor<AuditEvent> captor = ArgumentCaptor.forClass(AuditEvent.class);
